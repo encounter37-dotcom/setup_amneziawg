@@ -226,19 +226,35 @@ get_dns_settings() {
     printf -v "$__result_var" '%s' "$dns_line"
 }
 
+generate_random_hex() {
+    local byte_len=$1
+    if command -v openssl &>/dev/null; then
+        openssl rand -hex "$byte_len"
+    elif [ -r /dev/urandom ]; then
+        od -An -tx1 -N "$byte_len" /dev/urandom | tr -d ' \n'
+    else
+        local out=""
+        for ((k=0; k<byte_len; k++)); do
+            printf -v byte "%02x" $((RANDOM % 256))
+            out+="$byte"
+        done
+        echo "$out"
+    fi
+}
+
 get_obfuscation_settings() {
     local __result_var=$1
     local obfuscation_settings=""
     
     echo
-    read -p "❓ Включить отправку мусорных пакетов для маскировки AmneziaWG? (1 - да, 2 - нет): " use_obfs_choice
+    read -p "❓ Включить маскировку AmneziaWG 2.0 (мусорные пакеты и сигнатуры I1-I5)? (1 - да, 2 - нет): " use_obfs_choice
     if [[ "$use_obfs_choice" != "1" ]]; then
         printf -v "$__result_var" ''
         return
     fi
     
     echo
-    echo "⚙️  Выберите параметры маскировки:"
+    echo "⚙️  Выберите параметры маскировки (Jc / Jmin / Jmax):"
     echo "   1. Jc = 4, Jmin = 40, Jmax = 70"
     echo "   2. Jc = 8, Jmin = 40, Jmax = 70"
     echo "   3. Jc = 120, Jmin = 23, Jmax = 911"
@@ -267,13 +283,76 @@ get_obfuscation_settings() {
            ;;
     esac
 
-    local s1=$((RANDOM % 100 + 15))
-    local s2=$((RANDOM % 100 + 120))
+    echo
+    echo "⚙️  Выберите профиль сигнатурных пакетов (I1-I5) для AmneziaWG 2.0:"
+    echo "   1. QUIC (имитация HTTP/3 / QUIC-трафика — рекомендуется)"
+    echo "   2. Случайная генерация I1-I5 (уникальные случайные байты)"
+    echo "   3. Только I1 (минимальный CPS-пакет со случайными данными)"
+    
+    local cps_selection
+    while true; do
+        read -p "-> " cps_selection
+        if [[ "$cps_selection" =~ ^[1-3]$ ]]; then
+            break
+        else
+            echo "❌ Неверный выбор."
+        fi
+    done
+
+    # Размеры мусорных префиксов (S1-S4 должны быть уникальны и не вызывать коллизий размеров пакетов)
+    local s1=$((RANDOM % 50 + 15))
+    local s2=$((RANDOM % 50 + 70))
+    local s3=$((RANDOM % 50 + 125))
+    local s4=$((RANDOM % 50 + 180))
+
+    # Заголовки типов пакетов (H1-H4)
     local h1=$((RANDOM % 100000000 + 100000))
     local h2=$((RANDOM % 100000000 + 100000000))
     local h3=$((RANDOM % 100000000 + 200000000))
     local h4=$((RANDOM % 100000000 + 300000000))
-    printf -v obfuscation_settings "Jc = %d\nJmin = %d\nJmax = %d\nS1 = %d\nS2 = %d\nH1 = %d\nH2 = %d\nH3 = %d\nH4 = %d" "$jc" "$jmin" "$jmax" "$s1" "$s2" "$h1" "$h2" "$h3" "$h4"
+
+    # Параметры CPS (I1-I5) для AmneziaWG 2.0 (совместимы с Windows tunnel.dll: только <b 0x...> и <r N>)
+    local i1="" i2="" i3="" i4="" i5=""
+    case $cps_selection in
+        1)
+            local quic_cid; quic_cid=$(generate_random_hex 8)
+            local quic_pad; quic_pad=$(generate_random_hex 32)
+            i1="<b 0xc00000000108${quic_cid}00004400${quic_pad}><r 32>"
+            i2="<b 0xd00000000108${quic_cid}><r 24>"
+            i3="<r 48>"
+            i4="<b 0xe000000001><r 16>"
+            i5="<r 32>"
+            ;;
+        2)
+            local b1; b1=$(generate_random_hex $((RANDOM % 12 + 8)))
+            local b2; b2=$(generate_random_hex $((RANDOM % 12 + 8)))
+            local b3; b3=$(generate_random_hex $((RANDOM % 8 + 4)))
+            local r1=$((RANDOM % 48 + 16))
+            local r2=$((RANDOM % 48 + 16))
+            local r3=$((RANDOM % 64 + 16))
+            local r4=$((RANDOM % 32 + 12))
+            local r5=$((RANDOM % 32 + 8))
+            i1="<b 0x${b1}><r ${r1}>"
+            i2="<b 0x${b2}><r ${r2}>"
+            i3="<r ${r3}>"
+            i4="<b 0x${b3}><r ${r4}>"
+            i5="<r ${r5}>"
+            ;;
+        3)
+            local b1; b1=$(generate_random_hex $((RANDOM % 16 + 12)))
+            local r1=$((RANDOM % 64 + 24))
+            i1="<b 0x${b1}><r ${r1}>"
+            ;;
+    esac
+
+    printf -v obfuscation_settings "Jc = %d\nJmin = %d\nJmax = %d\nS1 = %d\nS2 = %d\nS3 = %d\nS4 = %d\nH1 = %d\nH2 = %d\nH3 = %d\nH4 = %d" \
+        "$jc" "$jmin" "$jmax" "$s1" "$s2" "$s3" "$s4" "$h1" "$h2" "$h3" "$h4"
+
+    [ -n "$i1" ] && obfuscation_settings+=$'\n'"I1 = $i1"
+    [ -n "$i2" ] && obfuscation_settings+=$'\n'"I2 = $i2"
+    [ -n "$i3" ] && obfuscation_settings+=$'\n'"I3 = $i3"
+    [ -n "$i4" ] && obfuscation_settings+=$'\n'"I4 = $i4"
+    [ -n "$i5" ] && obfuscation_settings+=$'\n'"I5 = $i5"
     
     printf -v "$__result_var" '%s' "$obfuscation_settings"
 }
@@ -1348,7 +1427,7 @@ process_recreate_peer_block_inline() {
         local PEER_DNS
         PEER_DNS=$(echo "$OLD_PEER_CONFIG" | grep -oP 'DNS\s*=\s*\K.*')
         local PEER_OBFS
-        PEER_OBFS=$(echo "$OLD_PEER_CONFIG" | grep -E '^(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)\s*=.*')
+        PEER_OBFS=$(echo "$OLD_PEER_CONFIG" | grep -E '^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)\s*=.*')
 
 
         local NEW_PEER_PRIVATE NEW_PEER_PUBLIC NEW_PSK
@@ -1591,7 +1670,7 @@ edit_add_peers() {
     
     local DNS_SETTINGS=""; if [[ "$PEER_TYPE" == "client" ]]; then get_dns_settings DNS_SETTINGS "$has_ipv6"; fi
     local OBFUSCATION_SETTINGS=""
-    OBFUSCATION_SETTINGS=$(sudo grep -E '^(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)\s*=.*' "$SERVER_CONFIG_PATH" 2>/dev/null || true)
+    OBFUSCATION_SETTINGS=$(sudo grep -E '^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)\s*=.*' "$SERVER_CONFIG_PATH" 2>/dev/null || true)
 
     echo "🔧 Добавление..."; local AWG_INTERFACE="awg-$CONFIG_NAME"
     local was_active=false; if sudo awg show "$AWG_INTERFACE" &>/dev/null; then was_active=true; sudo awg-quick down "$AWG_INTERFACE" &>/dev/null; fi
