@@ -3,5 +3,5 @@ wget -O setup_amneziawg.sh https://raw.githubusercontent.com/encounter37-dotcom/
 ```
 
 ```bash
-sudo mv setup_amneziawg.sh /usr/local/bin/awg
+sudo mv setup_amneziawg.sh /usr/local/bin/ewg
 ```
