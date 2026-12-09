@@ -488,6 +488,18 @@ is_config_truly_active() {
     fi
 }
 
+start_awg_service() {
+    local AWG_INTERFACE=$1
+    if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
+        ensure_awg_systemd_resilience "${AWG_INTERFACE}"
+        if sudo systemctl enable --now "awg-quick@${AWG_INTERFACE}"; then
+            return 0
+        fi
+        echo "⚠️  systemctl вернул ошибку для awg-quick@${AWG_INTERFACE}, пробую прямой запуск awg-quick up..."
+    fi
+    sudo awg-quick up "${AWG_INTERFACE}"
+}
+
 ensure_awg_systemd_resilience() {
     local AWG_INTERFACE=$1
     local dropin_dir="/etc/systemd/system/awg-quick@${AWG_INTERFACE}.service.d"
@@ -766,8 +778,7 @@ EOF
     if [[ "$SERVER_HAS_PUBLIC_IPV6" == "true" ]]; then
         sudo sysctl -w net.ipv6.conf.all.forwarding=1 > /dev/null
     fi
-    ensure_awg_systemd_resilience "${AWG_INTERFACE}"
-    sudo systemctl enable --now "awg-quick@${AWG_INTERFACE}"
+    start_awg_service "${AWG_INTERFACE}"
     
     if verify_tunnel_activation "$AWG_INTERFACE"; then
         clear
@@ -1248,8 +1259,7 @@ EOF
     if [[ "$SERVER_HAS_PUBLIC_IPV6" == "true" ]]; then
         sudo sysctl -w net.ipv6.conf.all.forwarding=1 > /dev/null
     fi
-    ensure_awg_systemd_resilience "${AWG_INTERFACE}"
-    sudo systemctl enable --now "awg-quick@${AWG_INTERFACE}"
+    start_awg_service "${AWG_INTERFACE}"
     
     if verify_tunnel_activation "$AWG_INTERFACE"; then
         clear
