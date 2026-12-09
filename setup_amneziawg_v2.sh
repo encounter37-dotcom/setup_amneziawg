@@ -668,8 +668,15 @@ run_creation_flow_mode1() {
     local DNS_SETTINGS; get_dns_settings DNS_SETTINGS "$SERVER_HAS_PUBLIC_IPV6"
     local OBFUSCATION_SETTINGS; get_obfuscation_settings OBFUSCATION_SETTINGS
 
-    local AWG_MTU=1360
-    local AWG_MSS=1200
+    local DEFAULT_IFACE_M3
+    DEFAULT_IFACE_M3=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
+    local AWG_MTU=1320
+    local AWG_MSS=1268
+    calculate_mtu_and_mss "$DEFAULT_IFACE_M3" "$AWG_LAST_S1" "$AWG_LAST_S2" "$AWG_LAST_S3" "$AWG_LAST_S4" "$SERVER_HAS_PUBLIC_IPV6" AWG_MTU AWG_MSS
+    echo "📏 Рассчитано под S1-S4 (S4=$AWG_LAST_S4): MTU = $AWG_MTU, TCP MSS = $AWG_MSS"
+
+    local AWG_MTU=1320
+    local AWG_MSS=1268
     if [ -n "$OBFUSCATION_SETTINGS" ]; then
         calculate_mtu_and_mss "$DEFAULT_INTERFACE" "$AWG_LAST_S1" "$AWG_LAST_S2" "$AWG_LAST_S3" "$AWG_LAST_S4" "$SERVER_HAS_PUBLIC_IPV6" AWG_MTU AWG_MSS
         echo "📏 Рассчитано под S1-S4 (S4=$AWG_LAST_S4): MTU = $AWG_MTU, TCP MSS = $AWG_MSS"
@@ -878,8 +885,8 @@ run_creation_flow_mode2() {
     local DNS_SETTINGS; get_dns_settings DNS_SETTINGS "$SERVER_HAS_PUBLIC_IPV6"
     local OBFUSCATION_SETTINGS; get_obfuscation_settings OBFUSCATION_SETTINGS
 
-    local AWG_MTU=1360
-    local AWG_MSS=1200
+    local AWG_MTU=1320
+    local AWG_MSS=1268
     if [ -n "$OBFUSCATION_SETTINGS" ]; then
         calculate_mtu_and_mss "$DEFAULT_INTERFACE" "$AWG_LAST_S1" "$AWG_LAST_S2" "$AWG_LAST_S3" "$AWG_LAST_S4" "$SERVER_HAS_PUBLIC_IPV6" AWG_MTU AWG_MSS
         echo "📏 Рассчитано под S1-S4 (S4=$AWG_LAST_S4): MTU = $AWG_MTU, TCP MSS = $AWG_MSS"
