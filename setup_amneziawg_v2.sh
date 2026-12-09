@@ -1,28 +1,36 @@
 #!/bin/bash
 
-# AmneziaWG Easy Setup by Internet Helper (Version 1.0 - Start)
+# AmneziaWG Easy Setup by Internet Helper (Version 1.0 - Fixed)
 
 set -e
 
 # --- ФУНКЦИЯ-ПЕРЕХВАТЧИК ДЛЯ АВАРИЙНОГО ЗАВЕРШЕНИЯ ---
 cleanup_on_exit() {
     echo -e "\n\n❌ Скрипт был прерван. Выполняется очистка..."
-    # Завершаем сервер экспорта, если он был запущен
-    if [ -n "$SERVER_PID" ] && ps -p "$SERVER_PID" > /dev/null; then
-        sudo kill "$SERVER_PID" 2>/dev/null
+    if [ -n "${SERVER_PID:-}" ] && ps -p "$SERVER_PID" > /dev/null 2>&1; then
+        sudo kill "$SERVER_PID" 2>/dev/null || true
     fi
-    # Удаляем временный архив, если он остался
-    if [ -n "$CONFIG_DIR" ] && [ -n "$ARCHIVE_NAME" ] && [ -f "$CONFIG_DIR/$ARCHIVE_NAME" ]; then
+    if [ -n "${CONFIG_DIR:-}" ] && [ -n "${ARCHIVE_NAME:-}" ] && [ -f "$CONFIG_DIR/$ARCHIVE_NAME" ]; then
         sudo rm -f "$CONFIG_DIR/$ARCHIVE_NAME"
     fi
     echo "✅ Очистка завершена."
-    
-    # Принудительно завершаем скрипт с кодом, соответствующим прерыванию по Ctrl+C
     exit 130
 }
 
-# Устанавливаем перехватчик на сигналы прерывания (Ctrl+C) и завершения
 trap cleanup_on_exit INT TERM
+
+persist_ip_forwarding() {
+    local has_ipv6="${1:-false}"
+    sudo sysctl -w net.ipv4.ip_forward=1 > /dev/null
+    sudo mkdir -p /etc/sysctl.d
+    {
+        echo "net.ipv4.ip_forward = 1"
+        if [[ "$has_ipv6" == "true" ]]; then
+            echo "net.ipv6.conf.all.forwarding = 1"
+        fi
+    } | sudo tee /etc/sysctl.d/99-amneziawg-forward.conf > /dev/null
+    sudo sysctl -p /etc/sysctl.d/99-amneziawg-forward.conf > /dev/null
+}
 
 # --- ФУНКЦИЯ: ЕДИНАЯ ПРОВЕРКА ПРИ ПЕРВОМ ЗАПУСКЕ (ЗАВИСИМОСТИ И БЕЗОПАСНОСТЬ) ---
 run_first_time_setup() {
@@ -32,25 +40,26 @@ run_first_time_setup() {
     fi
 
     echo "⚙️  Проверка необходимых пакетов..."
-    
-    # --- Проверка зависимостей ---
+
     if ! command -v apt-get &> /dev/null; then
         echo "❌ Ошибка! Этот скрипт предназначен для Debian-подобных систем (использующих apt)."
         echo "❌ На вашей системе не найден пакетный менеджер 'apt-get'."
         exit 1
     fi
-    
+
     local missing_deps=()
     local need_awg=false
     ! command -v qrencode &> /dev/null && missing_deps+=("qrencode")
     ! command -v zip &> /dev/null && missing_deps+=("zip")
     ! command -v python3 &> /dev/null && missing_deps+=("python3")
     ! command -v sudo &> /dev/null && missing_deps+=("sudo")
+    ! command -v iptables &> /dev/null && missing_deps+=("iptables")
+    ! command -v sysctl &> /dev/null && missing_deps+=("procps")
     ! command -v ss &> /dev/null && ! command -v netstat &> /dev/null && missing_deps+=("iproute2" "net-tools")
 
     if ! command -v awg &> /dev/null || ! command -v awg-quick &> /dev/null; then
         need_awg=true
-        missing_deps+=("ca-certificates" "curl" "gpg" "dkms" "build-essential" "linux-headers-$(uname -r)" "amneziawg")
+        missing_deps+=("ca-certificates" "curl" "gpg" "dkms" "build-essential" "iproute2" "iptables" "procps" "amneziawg")
     fi
 
     if [ ${#missing_deps[@]} -gt 0 ]; then
@@ -62,12 +71,15 @@ run_first_time_setup() {
             sudo apt-get update
             if $need_awg; then
                 sudo apt-get install -y ca-certificates curl gpg
-                sudo mkdir -p /usr/share/keyrings
-                curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x75C9DD72C799870E310542E24166F2C257290828" | sudo gpg --dearmor -o /usr/share/keyrings/amnezia-ppa.gpg
-                echo "deb [signed-by=/usr/share/keyrings/amnezia-ppa.gpg] https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu noble main" | sudo tee /etc/apt/sources.list.d/amnezia-ppa.list > /dev/null
-                sudo apt-get update
+                sudo apt-get install -y "linux-headers-$(uname -r)" 2>/dev/null || sudo apt-get install -y linux-headers-amd64 2>/dev/null || true
+                if ! sudo apt-get install -y amneziawg amneziawg-tools 2>/dev/null; then
+                    sudo mkdir -p /usr/share/keyrings
+                    curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x75C9DD72C799870E310542E24166F2C257290828" | sudo gpg --dearmor --yes -o /usr/share/keyrings/amnezia-ppa.gpg
+                    echo "deb [signed-by=/usr/share/keyrings/amnezia-ppa.gpg] https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu noble main" | sudo tee /etc/apt/sources.list.d/amnezia-ppa.list > /dev/null
+                    sudo apt-get update
+                fi
             fi
-            sudo apt-get install -y "${missing_deps[@]}"
+            sudo apt-get install -y "${missing_deps[@]}" amneziawg-tools 2>/dev/null || sudo apt-get install -y "${missing_deps[@]}"
             sudo modprobe amneziawg || true
             echo "✅ Установка завершена!"
         else
@@ -79,18 +91,15 @@ run_first_time_setup() {
         echo "✅ Все необходимые пакеты установлены!"
     fi
 
-    # --- Проверки безопасности ---
     echo "🛡️  Проверка безопасности..."
     local needs_pause=false
-
-    # Проверка SSH и Firewall
     security_issues=false
 
     if command -v sshd &> /dev/null; then
        local permit_root_login
-       permit_root_login=$(sudo sshd -T | grep -i '^permitrootlogin' | awk '{print $2}')
+       permit_root_login=$(sudo sshd -T 2>/dev/null | grep -i '^permitrootlogin' | awk '{print $2}')
        local password_auth
-       password_auth=$(sudo sshd -T | grep -i '^passwordauthentication' | awk '{print $2}')
+       password_auth=$(sudo sshd -T 2>/dev/null | grep -i '^passwordauthentication' | awk '{print $2}')
        if [[ "$permit_root_login" != "no" ]] || [[ "$password_auth" != "no" ]]; then
            if [[ "$password_auth" != "no" ]]; then
                echo "⚠️  Обнаружено: Аутентификация по паролю"
@@ -120,14 +129,13 @@ run_first_time_setup() {
        printf "🔗 https://github.com/Internet-Helper/AmneziaWG-Auto-Setup-Script/wiki \n"
        needs_pause=true
     fi
-    
-    # Если были показаны предупреждения, делаем паузу
+
     if [ "$needs_pause" = true ]; then
         echo
         read -p "Нажмите Enter, чтобы продолжить..."
         echo
     fi
-    
+
     echo "✅ Проверки безопасности и пакетов завершены."
     sudo mkdir -p /etc/amnezia/amneziawg
     sudo touch "$CHECKED_FLAG_FILE"
@@ -152,7 +160,7 @@ get_server_public_ip() {
             break
         fi
     done
-    
+
     if [ -z "$public_ip_v4" ]; then
         public_ip_v4=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $7; exit}')
     fi
@@ -174,14 +182,11 @@ get_server_public_ip() {
     fi
 }
 
-
-# --- ФУНКЦИЯ-ПОМОЩНИК ДЛЯ ПАУЗЫ ПОСЛЕ ВАЖНЫХ ОПЕРАЦИЙ ---
 pause_and_wait() {
     echo
     read -p "Нажмите Enter для возврата в главное меню..."
 }
 
-# --- ФУНКЦИИ-ПОМОЩНИКИ ДЛЯ КОНФИГУРАЦИИ ---
 get_dns_settings() {
     local __result_var=$1
     local has_ipv6=$2
@@ -195,12 +200,12 @@ get_dns_settings() {
         printf -v "$__result_var" ''
         return
     fi
-    
+
     echo
     echo "❓ Выберите DNS:"
     echo "   1. Cloudflare + Google"
     echo "   2. Прокси DNS (обход геоблокировок - актуально для российских серверов)"
-    
+
     local dns_selection
     while true; do
         read -p "-> " dns_selection
@@ -226,7 +231,7 @@ get_dns_settings() {
     else
         dns_line="DNS = $dns_ipv4"
     fi
-    
+
     printf -v "$__result_var" '%s' "$dns_line"
 }
 
@@ -265,7 +270,6 @@ calculate_mtu_and_mss() {
         fi
     fi
 
-    # Учитываем накладные расходы: IPv4/IPv6 + UDP + AWG + префикс S4 + запас под PPPoE/CGNAT/мобильную сеть (32 байта)
     local overhead=92
     if [[ "$has_ipv6" == "true" ]]; then
         overhead=112
@@ -280,14 +284,12 @@ calculate_mtu_and_mss() {
 
     local calc_mtu=$((iface_mtu - overhead - max_s))
 
-    # Безопасный диапазон MTU [1180..1380], чтобы пакеты с S4 гарантированно проходили без фрагментации
     if [ "$calc_mtu" -lt 1180 ]; then
         calc_mtu=1180
     elif [ "$calc_mtu" -gt 1380 ]; then
         calc_mtu=1380
     fi
 
-    # TCP MSS = MTU - заголовки IP/TCP - 12 байт под TCP Timestamps (RFC 7323)
     local ip_tcp_hdr=52
     if [[ "$has_ipv6" == "true" ]]; then
         ip_tcp_hdr=72
@@ -305,28 +307,24 @@ get_obfuscation_settings() {
     local __result_var=$1
     local obfuscation_settings=""
 
-    # Стабильные и безопасные случайные параметры маскировки AmneziaWG 2.0 (полностью автоматически)
-    local jc=$((RANDOM % 6 + 4))          # 4..9 пакетов (не перегружает канал и мобильную связь)
-    local jmin=$((RANDOM % 21 + 40))      # 40..60 байт
-    local jmax=$((RANDOM % 181 + 120))    # 120..300 байт (строго < MTU, не вызывает дроп на DPI/NAT)
+    local jc=$((RANDOM % 6 + 4))
+    local jmin=$((RANDOM % 21 + 40))
+    local jmax=$((RANDOM % 181 + 120))
 
-    # Уникальные размеры мусорных префиксов S1-S4 (исключают совпадение размеров пакетов)
-    local s1=$((RANDOM % 40 + 15))        # 15..54
-    local s2=$((RANDOM % 45 + 65))        # 65..109
-    local s3=$((RANDOM % 45 + 120))       # 120..164
-    local s4=$((RANDOM % 45 + 175))       # 175..219
+    local s1=$((RANDOM % 40 + 15))
+    local s2=$((RANDOM % 45 + 65))
+    local s3=$((RANDOM % 45 + 120))
+    local s4=$((RANDOM % 45 + 175))
     AWG_LAST_S1=$s1
     AWG_LAST_S2=$s2
     AWG_LAST_S3=$s3
     AWG_LAST_S4=$s4
 
-    # Уникальные непересекающиеся диапазоны заголовков H1-H4
     local h1=$((RANDOM % 90000000 + 10000000))
     local h2=$((RANDOM % 90000000 + 110000000))
     local h3=$((RANDOM % 90000000 + 210000000))
     local h4=$((RANDOM % 90000000 + 310000000))
 
-    # Сигнатурные CPS-пакеты I1-I5 в стиле QUIC (совместимы с Linux, Android, iOS и Windows tunnel.dll)
     local quic_cid; quic_cid=$(generate_random_hex 8)
     local quic_pad; quic_pad=$(generate_random_hex 32)
     local i1="<b 0xc00000000108${quic_cid}00004400${quic_pad}><r 32>"
@@ -348,10 +346,10 @@ get_network_base() {
     local prompt_message=$3
     shift 3
     local used_subnets=("${@}")
-    
+
     local tunnel_subnets
     tunnel_subnets=$(sudo grep -hRo --exclude='*.zip' 'Address\s*=\s*[0-9\.\/]*' /etc/amnezia/amneziawg/*/awg-*.conf 2>/dev/null | grep -o '[0-9\.]\+\/24' | sed 's/\.[0-9]\{1,3\}\/24$/\.0\/24/' || true)
-    
+
     local lan_subnets
     lan_subnets=$(sudo grep -hRo --exclude='*.zip' 'AllowedIPs\s*=\s*.*' /etc/amnezia/amneziawg/*/awg-*.conf 2>/dev/null | \
                   tr ',' '\n' | \
@@ -416,7 +414,7 @@ get_network_base() {
             1) chosen_subnet=$val1 ;;
             2) chosen_subnet=$val2 ;;
             3) chosen_subnet=$val3 ;;
-            4) 
+            4)
                 read -p "🔎 Введите числа для подсети (например, 10.100.200 или 192.168.55): " custom_prefix
                 if [[ "$custom_prefix" =~ ^(10\.([0-9]{1,3}\.){1,2}[0-9]{1,3})$ || "$custom_prefix" =~ ^(172\.(1[6-9]|2[0-9]|3[0-1])\.[0-9]{1,3})$ || "$custom_prefix" =~ ^(192\.168\.[0-9]{1,3})$ ]]; then
                     local proposed_subnet="${custom_prefix}.0/24"
@@ -461,7 +459,7 @@ get_router_lan_subnet() {
 get_config_mode() {
     local conf_name=$1
     local config_file
-    
+
     config_file=$(sudo find "/etc/amnezia/amneziawg/$conf_name" -name "awg-*.conf" -print -quit 2>/dev/null)
 
     if [ -f "$config_file" ]; then
@@ -488,6 +486,16 @@ is_config_truly_active() {
     fi
 }
 
+ensure_awg_systemd_resilience() {
+    local AWG_INTERFACE=$1
+    local dropin_dir="/etc/systemd/system/awg-quick@${AWG_INTERFACE}.service.d"
+    sudo rm -rf "$dropin_dir"
+    if ip link show "$AWG_INTERFACE" &>/dev/null && ! systemctl is-active --quiet "awg-quick@${AWG_INTERFACE}"; then
+        sudo ip link delete dev "$AWG_INTERFACE" 2>/dev/null || true
+    fi
+    sudo systemctl daemon-reload 2>/dev/null || true
+}
+
 start_awg_service() {
     local AWG_INTERFACE=$1
     if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
@@ -500,17 +508,10 @@ start_awg_service() {
     sudo awg-quick up "${AWG_INTERFACE}"
 }
 
-ensure_awg_systemd_resilience() {
-    local AWG_INTERFACE=$1
-    local dropin_dir="/etc/systemd/system/awg-quick@${AWG_INTERFACE}.service.d"
-    sudo rm -rf "$dropin_dir"
-    sudo systemctl daemon-reload 2>/dev/null || true
-}
-
 verify_tunnel_activation() {
     local AWG_INTERFACE=$1
     echo "⌛ Проверка активации..."
-    sleep 2 
+    sleep 2
     if sudo awg show "$AWG_INTERFACE" &>/dev/null; then
         echo "✅ Туннель '$AWG_INTERFACE' успешно активирован!"
         return 0
@@ -524,11 +525,11 @@ verify_tunnel_activation() {
 deep_clean_config() {
     local CONFIG_NAME=$1
     local AWG_INTERFACE="awg-$CONFIG_NAME"
-    
+
     sudo awg-quick down "$AWG_INTERFACE" &>/dev/null || true
     sudo systemctl stop "awg-quick@${AWG_INTERFACE}" &>/dev/null || true
     sudo systemctl disable "awg-quick@${AWG_INTERFACE}" &>/dev/null || true
-    
+
     sudo rm -f "/etc/amnezia/amneziawg/${AWG_INTERFACE}.conf"
     sudo rm -rf "/etc/amnezia/amneziawg/$CONFIG_NAME"
     sudo rm -rf "/etc/systemd/system/awg-quick@${AWG_INTERFACE}.service.d"
@@ -553,20 +554,17 @@ export_configs() {
 
     local PORT=58585
     if command -v ss &> /dev/null; then
-        # Используем ss для проверки порта
         while sudo ss -tlnp | grep -q ":$PORT "; do
             PORT=$((PORT + 1))
         done
     elif command -v netstat &> /dev/null; then
-        # Используем netstat как запасной вариант
         while sudo netstat -tlnp | grep -q ":$PORT "; do
             PORT=$((PORT + 1))
         done
     else
-        # Если нет ни ss, ни netstat, используем порт по умолчанию с предупреждением
         echo "⚠️  Утилиты 'ss' и 'netstat' не найдены. Не могу проверить доступность порта. Использую 58800 по умолчанию."
     fi
-    
+
     local SERVER_IP; SERVER_IP=$(get_server_public_ip)
     if [ "$SERVER_IP" == "error" ]; then
         echo "❌ Критическая ошибка: не удалось определить IP-адрес сервера для Endpoint."
@@ -584,7 +582,7 @@ export_configs() {
 
     printf "📌 Ссылка на архив %s:\n" "$ARCHIVE_NAME"
     printf "🔗 http://%s:%s/%s\n\n" "$SERVER_IP" "$PORT" "$ARCHIVE_NAME"
-    
+
     echo "📱 Или отсканируйте QR-код для загрузки архива:"
     echo
     if command -v qrencode &>/dev/null; then
@@ -597,9 +595,9 @@ export_configs() {
     read -p "📌 Ссылка будет активна 10 минут, или пока вы не нажмете Enter... "
 
     echo
-    sudo kill $SERVER_PID 2>/dev/null
-    if ps -p $TIMER_PID > /dev/null; then
-        kill $TIMER_PID 2>/dev/null 
+    sudo kill $SERVER_PID 2>/dev/null || true
+    if ps -p $TIMER_PID > /dev/null 2>&1; then
+        kill $TIMER_PID 2>/dev/null || true
     fi
     sudo rm -f "$CONFIG_DIR/$ARCHIVE_NAME"
 
@@ -624,12 +622,12 @@ generate_client_allowed_ips_string() {
 # --- ФУНКЦИЯ СОЗДАНИЯ: РЕЖИМ 1 ---
 run_creation_flow_mode1() {
     local CONFIG_NAME=$1; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local AWG_INTERFACE="awg-$CONFIG_NAME"
-    
+
     if ip link show "$AWG_INTERFACE" &>/dev/null; then echo "❌ Ошибка: Сетевой интерфейс '$AWG_INTERFACE' уже существует."; return 1; fi
-    
+
     DEFAULT_INTERFACE=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
     if [ -z "$DEFAULT_INTERFACE" ]; then echo "❌ Не удалось определить сетевой интерфейс по умолчанию."; return 1; fi
-    
+
     SERVER_IP=$(get_server_public_ip)
     if [ "$SERVER_IP" == "error" ]; then echo "❌ Не удалось определить IP-адрес сервера."; return 1; fi
 
@@ -643,7 +641,7 @@ run_creation_flow_mode1() {
             fi
         done
     fi
-    
+
     local LISTEN_PORT
     local SUGGESTED_PORT=$((max_port + 1))
     echo
@@ -675,26 +673,17 @@ run_creation_flow_mode1() {
     local DNS_SETTINGS; get_dns_settings DNS_SETTINGS "$SERVER_HAS_PUBLIC_IPV6"
     local OBFUSCATION_SETTINGS; get_obfuscation_settings OBFUSCATION_SETTINGS
 
-    local DEFAULT_IFACE_M3
-    DEFAULT_IFACE_M3=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
-    local AWG_MTU=1320
-    local AWG_MSS=1268
-    if [ -n "$OBFUSCATION_SETTINGS" ]; then
-        calculate_mtu_and_mss "$DEFAULT_IFACE_M3" "$AWG_LAST_S1" "$AWG_LAST_S2" "$AWG_LAST_S3" "$AWG_LAST_S4" "$SERVER_HAS_PUBLIC_IPV6" AWG_MTU AWG_MSS
-        echo "📏 Рассчитано под S1-S4 (S4=$AWG_LAST_S4): MTU = $AWG_MTU, TCP MSS = $AWG_MSS"
-    fi
-
     local AWG_MTU=1320
     local AWG_MSS=1268
     if [ -n "$OBFUSCATION_SETTINGS" ]; then
         calculate_mtu_and_mss "$DEFAULT_INTERFACE" "$AWG_LAST_S1" "$AWG_LAST_S2" "$AWG_LAST_S3" "$AWG_LAST_S4" "$SERVER_HAS_PUBLIC_IPV6" AWG_MTU AWG_MSS
         echo "📏 Рассчитано под S1-S4 (S4=$AWG_LAST_S4): MTU = $AWG_MTU, TCP MSS = $AWG_MSS"
     fi
-    
+
     local SERVER_ADDRESS_LINE="Address = ${AWG_NETWORK_V4_PREFIX}.1/24"
     local POST_UP_CMDS="PostUp = iptables -A FORWARD -i %i -j ACCEPT --wait 10; iptables -t nat -A POSTROUTING -o $DEFAULT_INTERFACE -j MASQUERADE --wait 10; iptables -t mangle -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10"
     local POST_DOWN_CMDS="PostDown = iptables -D FORWARD -i %i -j ACCEPT --wait 10; iptables -t nat -D POSTROUTING -o $DEFAULT_INTERFACE -j MASQUERADE --wait 10; iptables -t mangle -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10"
-    
+
     local NEW_OCTET_3=$(echo $AWG_NETWORK_V4_PREFIX | cut -d'.' -f3)
     local NEW_OCTET_2=$(echo $AWG_NETWORK_V4_PREFIX | cut -d'.' -f2)
     local AWG_NETWORK_V6=""
@@ -707,13 +696,13 @@ run_creation_flow_mode1() {
 
     echo -e "\n🚀 Запуск конфигурации '$CONFIG_NAME'..."
     sudo mkdir -p "$CONFIG_DIR"; sudo chmod 700 "$CONFIG_DIR"
-    
+
     SERVER_PRIVATE=$(awg genkey); SERVER_PUBLIC=$(echo "$SERVER_PRIVATE" | awg pubkey)
     declare -a CLIENT_PRIVATE_KEYS; declare -a CLIENT_PUBLIC_KEYS; declare -a CLIENT_PSKS
     for i in $(seq 1 $CLIENT_COUNT); do
         CLIENT_PRIVATE_KEYS[$i]=$(awg genkey); CLIENT_PUBLIC_KEYS[$i]=$(echo "${CLIENT_PRIVATE_KEYS[$i]}" | awg pubkey); CLIENT_PSKS[$i]=$(awg genpsk)
     done
-    
+
     SERVER_CONFIG_FILE_NAME="${AWG_INTERFACE}.conf"
     {
         echo "# $CONFIG_NAME (Mode 1)"
@@ -732,7 +721,7 @@ run_creation_flow_mode1() {
             local CLIENT_IP_V6="${AWG_NETWORK_V6}$((i + 1))"
             CLIENT_ALLOWED_IPS+=", ${CLIENT_IP_V6}/128"
         fi
-        
+
         sudo tee -a "$CONFIG_DIR/$SERVER_CONFIG_FILE_NAME" > /dev/null << EOF
 
 # Peer: Client $i
@@ -742,7 +731,7 @@ PresharedKey = ${CLIENT_PSKS[$i]}
 $CLIENT_ALLOWED_IPS
 EOF
     done
-    
+
     for i in $(seq 1 $CLIENT_COUNT); do
         local CLIENT_IP_V4="${AWG_NETWORK_V4_PREFIX}.$((i + 1))"
         local CLIENT_ADDRESS_LINE="Address = ${CLIENT_IP_V4}/24"
@@ -751,7 +740,7 @@ EOF
             CLIENT_ADDRESS_LINE+=", ${CLIENT_IP_V6}/64"
         fi
         local CLIENT_FILE=$([ $i -eq 1 ] && echo "client.conf" || echo "client${i}.conf")
-        
+
         {
             echo "# Client $i for $CONFIG_NAME"
             echo "[Interface]"
@@ -759,7 +748,7 @@ EOF
             echo "$CLIENT_ADDRESS_LINE"
             if [ -n "$DNS_SETTINGS" ]; then echo "$DNS_SETTINGS"; fi
             if [ -n "$OBFUSCATION_SETTINGS" ]; then echo "MTU = $AWG_MTU"; printf "%s\n" "$OBFUSCATION_SETTINGS"; fi
-            
+
             echo ""
             echo "[Peer]"
             echo "PublicKey = $SERVER_PUBLIC"
@@ -769,14 +758,11 @@ EOF
             echo "PersistentKeepalive = 15"
         } | sudo tee "$CONFIG_DIR/$CLIENT_FILE" > /dev/null
     done
-    
+
     sudo chmod 600 "$CONFIG_DIR"/*; sudo ln -sf "$CONFIG_DIR/$SERVER_CONFIG_FILE_NAME" "/etc/amnezia/amneziawg/$SERVER_CONFIG_FILE_NAME"
-    sudo sysctl -w net.ipv4.ip_forward=1 > /dev/null
-    if [[ "$SERVER_HAS_PUBLIC_IPV6" == "true" ]]; then
-        sudo sysctl -w net.ipv6.conf.all.forwarding=1 > /dev/null
-    fi
+    persist_ip_forwarding "$SERVER_HAS_PUBLIC_IPV6"
     start_awg_service "${AWG_INTERFACE}"
-    
+
     if verify_tunnel_activation "$AWG_INTERFACE"; then
         clear
         show_summary_for_config "$CONFIG_NAME"
@@ -787,7 +773,7 @@ EOF
 # --- ФУНКЦИЯ СОЗДАНИЯ: РЕЖИМ 2 ---
 run_creation_flow_mode2() {
     local CONFIG_NAME=$1; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local AWG_INTERFACE="awg-$CONFIG_NAME"
-    
+
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true)
     local active_mode2_config=""
     for conf in "${all_configs[@]}"; do
@@ -800,7 +786,7 @@ run_creation_flow_mode2() {
             fi
         fi
     done
-    
+
     if [ -n "$active_mode2_config" ]; then
         echo "⚠️  ВНИМАНИЕ! Обнаружена активная конфигурация в режиме 2 - '$active_mode2_config'"
         read -p "❓ Остановить и удалить '$active_mode2_config', чтобы создать новую? (1 - да, 2 - нет): " choice
@@ -817,10 +803,10 @@ run_creation_flow_mode2() {
     if [ -z "$DEFAULT_INTERFACE" ]; then echo "❌ Не удалось определить сетевой интерфейс по умолчанию."; return 1; fi
     DEFAULT_GATEWAY=$(ip -4 route ls | grep default | grep -Po '(?<=via )(\S+)' | head -1)
     if [ -z "$DEFAULT_GATEWAY" ]; then echo "❌ Не удалось определить шлюз по умолчанию."; return 1; fi
-    
+
     SERVER_IP=$(get_server_public_ip)
     if [ "$SERVER_IP" == "error" ]; then echo "❌ Не удалось определить IP-адрес сервера."; return 1; fi
-    
+
     local max_port=58799; local max_table_id=100
     if [ -d "/etc/amnezia/amneziawg" ]; then
         for dir in /etc/amnezia/amneziawg/*/ ; do
@@ -833,7 +819,7 @@ run_creation_flow_mode2() {
         done
     fi
     local NEW_TABLE_ID=$((max_table_id + 1))
-    
+
     local LISTEN_PORT
     local SUGGESTED_PORT=$((max_port + 1))
     echo
@@ -856,13 +842,13 @@ run_creation_flow_mode2() {
     local AWG_SUBNET_V4; get_awg_network AWG_SUBNET_V4
     if [ -z "$AWG_SUBNET_V4" ]; then echo "❌ Не удалось определить подсеть для AmneziaWG."; return 1; fi
     local AWG_NETWORK_PREFIX; AWG_NETWORK_PREFIX=$(echo "$AWG_SUBNET_V4" | cut -d'.' -f1-3)
-    
-    local ROUTER_COUNT;
+
+    local ROUTER_COUNT
     echo
     while true; do read -p "❓ Сколько 📡 роутеров создать для '$CONFIG_NAME'? (1-100): " ROUTER_COUNT
         if [[ "$ROUTER_COUNT" =~ ^[0-9]+$ ]] && [ "$ROUTER_COUNT" -ge 1 ] && [ "$ROUTER_COUNT" -le 100 ]; then break; else echo "❌ Ошибка! Введите число от 1 до 100."; fi
     done
-    
+
     declare -a ROUTER_LAN_SUBNETS
     local chosen_lan_subnets=()
     for i in $(seq 1 $ROUTER_COUNT); do
@@ -872,7 +858,7 @@ run_creation_flow_mode2() {
         ROUTER_LAN_SUBNETS[$i]="$new_subnet"
         chosen_lan_subnets+=("$new_subnet")
     done
-    
+
     local GATEWAY_ROUTER_NUM=1
     if [ "$ROUTER_COUNT" -gt 1 ]; then
         echo
@@ -884,12 +870,12 @@ run_creation_flow_mode2() {
                 echo "❌ Ошибка! Введите число от 1 до ${ROUTER_COUNT}."; fi
         done
     fi
-    
+
     local CLIENT_COUNT
     while true; do echo; read -p "❓ Сколько 📱 клиентов создать для '$CONFIG_NAME'? (1-100): " CLIENT_COUNT
         if [[ "$CLIENT_COUNT" =~ ^[0-9]+$ ]] && [ "$CLIENT_COUNT" -ge 1 ] && [ "$CLIENT_COUNT" -le 100 ]; then break; else echo "❌ Ошибка! Введите число от 1 до 100."; fi
     done
-    
+
     local DNS_SETTINGS; get_dns_settings DNS_SETTINGS "$SERVER_HAS_PUBLIC_IPV6"
     local OBFUSCATION_SETTINGS; get_obfuscation_settings OBFUSCATION_SETTINGS
 
@@ -903,15 +889,15 @@ run_creation_flow_mode2() {
     echo -e "\n🚀 Запуск конфигурации '$CONFIG_NAME'..."
     sudo mkdir -p "$CONFIG_DIR"; sudo chmod 700 "$CONFIG_DIR"
 
-    SERVER_PRIVATE=$(awg genkey); SERVER_PUBLIC=$(echo "$SERVER_PRIVATE" | awg pubkey); 
+    SERVER_PRIVATE=$(awg genkey); SERVER_PUBLIC=$(echo "$SERVER_PRIVATE" | awg pubkey)
     declare -a ROUTER_PRIVKEYS; declare -a ROUTER_PUBKEYS; declare -a ROUTER_PSKS
     for i in $(seq 1 $ROUTER_COUNT); do ROUTER_PRIVKEYS[$i]=$(awg genkey); ROUTER_PUBKEYS[$i]=$(echo "${ROUTER_PRIVKEYS[$i]}" | awg pubkey); ROUTER_PSKS[$i]=$(awg genpsk); done
-    
+
     declare -a CLIENT_PRIVKEYS; declare -a CLIENT_PUBKEYS; declare -a CLIENT_PSKS
     for i in $(seq 1 $CLIENT_COUNT); do CLIENT_PRIVKEYS[$i]=$(awg genkey); CLIENT_PUBKEYS[$i]=$(echo "${CLIENT_PRIVKEYS[$i]}" | awg pubkey); CLIENT_PSKS[$i]=$(awg genpsk); done
-    
+
     local SERVER_WG_IP="${AWG_NETWORK_PREFIX}.1"
-    
+
     POST_UP="iptables -A INPUT -p udp --dport $LISTEN_PORT -j ACCEPT --wait 10; iptables -A FORWARD -i %i -j ACCEPT --wait 10; iptables -t nat -A POSTROUTING -o $DEFAULT_INTERFACE -j MASQUERADE --wait 10; iptables -t mangle -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; ip route add default dev $DEFAULT_INTERFACE via $DEFAULT_GATEWAY table $NEW_TABLE_ID ; ip rule add from $SERVER_IP table $NEW_TABLE_ID"
     POST_DOWN="iptables -D INPUT -p udp --dport $LISTEN_PORT -j ACCEPT --wait 10; iptables -D FORWARD -i %i -j ACCEPT --wait 10; iptables -t nat -D POSTROUTING -o $DEFAULT_INTERFACE -j MASQUERADE --wait 10; iptables -t mangle -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; ip rule delete from $SERVER_IP table $NEW_TABLE_ID ; ip route flush table $NEW_TABLE_ID"
 
@@ -935,7 +921,7 @@ run_creation_flow_mode2() {
         if [ "$i" -eq "$GATEWAY_ROUTER_NUM" ]; then
             ALLOWED_IPS+=", 0.0.0.0/0, ::/0"
         fi
-        
+
         sudo tee -a "$CONFIG_DIR/$SERVER_CONFIG_FILE_NAME" > /dev/null << EOF
 
 # Peer: Router $i (LAN: ${ROUTER_LAN_SUBNETS[$i]})
@@ -961,21 +947,20 @@ PersistentKeepalive = 15
 EOF
         ip_counter=$((ip_counter + 1))
     done
-    
+
     ip_counter=2
     for i in $(seq 1 $ROUTER_COUNT); do
         local ROUTER_WG_IP="${AWG_NETWORK_PREFIX}.$ip_counter"
         local ROUTER_FILE_NAME=$([ $i -eq 1 ] && echo "router.conf" || echo "router${i}.conf")
-        # ИСПРАВЛЕНИЕ: AllowedIPs для роутера в режиме 2
         local router_file_allowed_ips="${AWG_NETWORK_PREFIX}.0/24, 0.0.0.0/0, ::/0"
-        
+
         {
             echo "# Router $i for $CONFIG_NAME (LAN: ${ROUTER_LAN_SUBNETS[$i]})"
             echo "[Interface]"
             echo "PrivateKey = ${ROUTER_PRIVKEYS[$i]}"
             echo "Address = $ROUTER_WG_IP/24"
             if [ -n "$OBFUSCATION_SETTINGS" ]; then echo "MTU = $AWG_MTU"; printf "%s\n" "$OBFUSCATION_SETTINGS"; fi
-            
+
             echo ""
             echo "[Peer]"
             echo "PublicKey = $SERVER_PUBLIC"
@@ -987,11 +972,11 @@ EOF
 
         ip_counter=$((ip_counter + 1))
     done
-    
+
     for i in $(seq 1 $CLIENT_COUNT); do
         local CLIENT_WG_IP="${AWG_NETWORK_PREFIX}.$ip_counter"
         local CLIENT_FILE_NAME=$([ $i -eq 1 ] && echo "client.conf" || echo "client${i}.conf")
-        
+
         {
             echo "# Client $i for $CONFIG_NAME"
             echo "[Interface]"
@@ -999,7 +984,7 @@ EOF
             echo "Address = $CLIENT_WG_IP/24"
             if [ -n "$DNS_SETTINGS" ]; then echo "$DNS_SETTINGS"; fi
             if [ -n "$OBFUSCATION_SETTINGS" ]; then echo "MTU = $AWG_MTU"; printf "%s\n" "$OBFUSCATION_SETTINGS"; fi
-            
+
             echo ""
             echo "[Peer]"
             echo "PublicKey = $SERVER_PUBLIC"
@@ -1011,11 +996,11 @@ EOF
 
         ip_counter=$((ip_counter + 1))
     done
-    
+
     sudo chmod 600 "$CONFIG_DIR"/*; sudo ln -sf "$CONFIG_DIR/$SERVER_CONFIG_FILE_NAME" "/etc/amnezia/amneziawg/$SERVER_CONFIG_FILE_NAME"
-    sudo sysctl -w net.ipv4.ip_forward=1 > /dev/null; ensure_awg_systemd_resilience "${AWG_INTERFACE}"
-    sudo systemctl enable --now "awg-quick@${AWG_INTERFACE}"
-    
+    persist_ip_forwarding "$SERVER_HAS_PUBLIC_IPV6"
+    start_awg_service "${AWG_INTERFACE}"
+
     if verify_tunnel_activation "$AWG_INTERFACE"; then
         clear
         show_summary_for_config "$CONFIG_NAME"
@@ -1026,12 +1011,15 @@ EOF
 # --- ФУНКЦИЯ СОЗДАНИЯ: РЕЖИМ 3 ---
 run_creation_flow_mode3() {
     local CONFIG_NAME=$1; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local AWG_INTERFACE="awg-$CONFIG_NAME"
-    
+
     if ip link show "$AWG_INTERFACE" &>/dev/null; then echo "❌ Ошибка: Сетевой интерфейс '$AWG_INTERFACE' уже существует."; return 1; fi
-    
+
+    DEFAULT_INTERFACE=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
+    if [ -z "$DEFAULT_INTERFACE" ]; then echo "❌ Не удалось определить сетевой интерфейс по умолчанию."; return 1; fi
+
     SERVER_IP=$(get_server_public_ip)
     if [ "$SERVER_IP" == "error" ]; then echo "❌ Не удалось определить IP-адрес сервера."; return 1; fi
-    
+
     local max_port=58799
     if [ -d "/etc/amnezia/amneziawg" ]; then
         for dir in /etc/amnezia/amneziawg/*/ ; do
@@ -1042,7 +1030,7 @@ run_creation_flow_mode3() {
             fi
         done
     fi
-    
+
     local LISTEN_PORT
     local SUGGESTED_PORT=$((max_port + 1))
     echo
@@ -1058,17 +1046,17 @@ run_creation_flow_mode3() {
         fi
         break
     done
-    
+
     local AWG_SUBNET_V4; get_awg_network AWG_SUBNET_V4
     if [ -z "$AWG_SUBNET_V4" ]; then echo "❌ Не удалось определить подсеть для AmneziaWG."; return 1; fi
     local AWG_NETWORK_V4_PREFIX; AWG_NETWORK_V4_PREFIX=$(echo "$AWG_SUBNET_V4" | cut -d'.' -f1-3)
 
-    local ROUTER_COUNT;
+    local ROUTER_COUNT
     echo
     while true; do read -p "❓ Сколько 📡 роутеров создать для '$CONFIG_NAME'? (0-253): " ROUTER_COUNT
         if [[ "$ROUTER_COUNT" =~ ^[0-9]+$ ]] && [ "$ROUTER_COUNT" -ge 0 ] && [ "$ROUTER_COUNT" -le 253 ]; then break; else echo "❌ Ошибка! Введите число от 0 до 253."; fi
     done
-    
+
     declare -a ROUTER_LAN_SUBNETS
     local chosen_lan_subnets=()
     if [ "$ROUTER_COUNT" -gt 0 ]; then
@@ -1080,7 +1068,7 @@ run_creation_flow_mode3() {
             chosen_lan_subnets+=("$new_subnet")
         done
     fi
-    
+
     local CLIENT_COUNT
     echo
     while true; do read -p "❓ Сколько 📱 клиентов создать для '$CONFIG_NAME'? (0-253): " CLIENT_COUNT
@@ -1094,11 +1082,18 @@ run_creation_flow_mode3() {
     local DNS_SETTINGS; get_dns_settings DNS_SETTINGS "$SERVER_HAS_PUBLIC_IPV6"
     local OBFUSCATION_SETTINGS; get_obfuscation_settings OBFUSCATION_SETTINGS
 
+    local AWG_MTU=1320
+    local AWG_MSS=1268
+    if [ -n "$OBFUSCATION_SETTINGS" ]; then
+        calculate_mtu_and_mss "$DEFAULT_INTERFACE" "$AWG_LAST_S1" "$AWG_LAST_S2" "$AWG_LAST_S3" "$AWG_LAST_S4" "$SERVER_HAS_PUBLIC_IPV6" AWG_MTU AWG_MSS
+        echo "📏 Рассчитано под S1-S4 (S4=$AWG_LAST_S4): MTU = $AWG_MTU, TCP MSS = $AWG_MSS"
+    fi
+
     local client_allowed_ips
     client_allowed_ips=$(generate_client_allowed_ips_string "$AWG_SUBNET_V4" "${ROUTER_LAN_SUBNETS[@]}")
 
     local SERVER_ADDRESS_LINE="Address = ${AWG_NETWORK_V4_PREFIX}.1/24"
-    
+
     local NEW_OCTET_3=$(echo $AWG_NETWORK_V4_PREFIX | cut -d'.' -f3)
     local NEW_OCTET_2=$(echo $AWG_NETWORK_V4_PREFIX | cut -d'.' -f2)
     local AWG_NETWORK_V6=""
@@ -1106,13 +1101,13 @@ run_creation_flow_mode3() {
         AWG_NETWORK_V6="fd42:42:$(printf '%x' $NEW_OCTET_2):$(printf '%x' $NEW_OCTET_3)::"
         SERVER_ADDRESS_LINE+=", ${AWG_NETWORK_V6}1/64"
     fi
-    
+
     echo -e "\n🚀 Запуск конфигурации '$CONFIG_NAME'..."
-    
+
     sudo mkdir -p "$CONFIG_DIR"; sudo chmod 700 "$CONFIG_DIR"
-    
+
     SERVER_PRIVATE=$(awg genkey); SERVER_PUBLIC=$(echo "$SERVER_PRIVATE" | awg pubkey)
-    
+
     declare -a ROUTER_PRIVATE_KEYS; declare -a ROUTER_PUBLIC_KEYS; declare -a ROUTER_PSKS
     if [ "$ROUTER_COUNT" -gt 0 ]; then
       for i in $(seq 1 $ROUTER_COUNT); do ROUTER_PRIVATE_KEYS[$i]=$(awg genkey); ROUTER_PUBLIC_KEYS[$i]=$(echo "${ROUTER_PRIVATE_KEYS[$i]}" | awg pubkey); ROUTER_PSKS[$i]=$(awg genpsk); done
@@ -1122,7 +1117,7 @@ run_creation_flow_mode3() {
     if [ "$CLIENT_COUNT" -gt 0 ]; then
       for i in $(seq 1 $CLIENT_COUNT); do CLIENT_PRIVATE_KEYS[$i]=$(awg genkey); CLIENT_PUBLIC_KEYS[$i]=$(echo "${CLIENT_PRIVATE_KEYS[$i]}" | awg pubkey); CLIENT_PSKS[$i]=$(awg genpsk); done
     fi
-    
+
     SERVER_CONFIG_FILE_NAME="${AWG_INTERFACE}.conf"
     local POST_UP_M3="PostUp = iptables -t mangle -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10"
     local POST_DOWN_M3="PostDown = iptables -t mangle -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10; iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $AWG_MSS --wait 10"
@@ -1141,7 +1136,7 @@ run_creation_flow_mode3() {
         echo "$POST_UP_M3"
         echo "$POST_DOWN_M3"
     } | sudo tee "$CONFIG_DIR/$SERVER_CONFIG_FILE_NAME" > /dev/null
-    
+
     local ip_counter=2
     if [ "$ROUTER_COUNT" -gt 0 ]; then
       for i in $(seq 1 $ROUTER_COUNT); do
@@ -1162,7 +1157,7 @@ EOF
           ip_counter=$((ip_counter + 1))
       done
     fi
-    
+
     if [ "$CLIENT_COUNT" -gt 0 ]; then
       for i in $(seq 1 $CLIENT_COUNT); do
           local CLIENT_IP_V4="${AWG_NETWORK_V4_PREFIX}.$ip_counter"
@@ -1182,7 +1177,7 @@ EOF
           ip_counter=$((ip_counter + 1))
       done
     fi
-    
+
     ip_counter=2
     if [ "$ROUTER_COUNT" -gt 0 ]; then
       for i in $(seq 1 $ROUTER_COUNT); do
@@ -1192,7 +1187,6 @@ EOF
               PEER_ADDRESS_LINE+=", ${AWG_NETWORK_V6}$ip_counter/64"
           fi
           local ROUTER_FILE=$([ $i -eq 1 ] && echo "router.conf" || echo "router${i}.conf")
-          # ИСПРАВЛЕНИЕ: AllowedIPs для роутера в режиме 3 теперь изолированы
           local individual_router_allowed_ips="${AWG_NETWORK_V4_PREFIX}.0/24, ${ROUTER_LAN_SUBNETS[$i]}"
 
           {
@@ -1222,7 +1216,7 @@ EOF
           if [[ "$SERVER_HAS_PUBLIC_IPV6" == "true" ]]; then
               PEER_ADDRESS_LINE+=", ${AWG_NETWORK_V6}$ip_counter/64"
           fi
-          
+
           local CLIENT_FILE_NAME
           if [ $i -eq 1 ]; then
               CLIENT_FILE_NAME="client.conf"
@@ -1237,7 +1231,7 @@ EOF
               echo "$PEER_ADDRESS_LINE"
               if [ -n "$DNS_SETTINGS" ]; then echo "$DNS_SETTINGS"; fi
               if [ -n "$OBFUSCATION_SETTINGS" ]; then echo "MTU = $AWG_MTU"; printf "%s\n" "$OBFUSCATION_SETTINGS"; fi
-              
+
               echo ""
               echo "[Peer]"
               echo "PublicKey = $SERVER_PUBLIC"
@@ -1246,18 +1240,15 @@ EOF
               echo "AllowedIPs = $client_allowed_ips"
               echo "PersistentKeepalive = 15"
           } | sudo tee "$CONFIG_DIR/$CLIENT_FILE_NAME" > /dev/null
-          
+
           ip_counter=$((ip_counter + 1))
       done
     fi
 
     sudo chmod 600 "$CONFIG_DIR"/*; sudo ln -sf "$CONFIG_DIR/$SERVER_CONFIG_FILE_NAME" "/etc/amnezia/amneziawg/$SERVER_CONFIG_FILE_NAME"
-    sudo sysctl -w net.ipv4.ip_forward=1 > /dev/null
-    if [[ "$SERVER_HAS_PUBLIC_IPV6" == "true" ]]; then
-        sudo sysctl -w net.ipv6.conf.all.forwarding=1 > /dev/null
-    fi
+    persist_ip_forwarding "$SERVER_HAS_PUBLIC_IPV6"
     start_awg_service "${AWG_INTERFACE}"
-    
+
     if verify_tunnel_activation "$AWG_INTERFACE"; then
         clear
         show_summary_for_config "$CONFIG_NAME"
@@ -1269,7 +1260,7 @@ EOF
 create_config() {
     clear
     local choice
-    
+
     while true; do
         echo "🔎 Выберите схему для новой конфигурации:"
         echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -1298,12 +1289,12 @@ create_config() {
     echo
     local CONFIG_NAME
     while true; do
-        read -p "❓ Выберите имя для новой конфигурации (только английские буквы, цифры или символы): " CONFIG_NAME
-        if [[ ! "$CONFIG_NAME" =~ ^[a-zA-Z0-9_-]+$ ]]; then 
+        read -p "❓ Выберите имя для новой конфигурации (интерфейс будет awg-<имя>, только a-z, A-Z, 0-9, _ или -): " CONFIG_NAME
+        if [[ ! "$CONFIG_NAME" =~ ^[a-zA-Z0-9_-]+$ ]]; then
             echo "❌ Ошибка! Недопустимое имя... Пожалуйста, используйте только a-z, A-Z, 0-9, _ или -"
             continue
         fi
-        if [ -d "/etc/amnezia/amneziawg/$CONFIG_NAME" ]; then 
+        if [ -d "/etc/amnezia/amneziawg/$CONFIG_NAME" ] || [ -f "/etc/amnezia/amneziawg/awg-${CONFIG_NAME}.conf" ]; then
             echo "❌ Ошибка: Конфигурация '$CONFIG_NAME' уже существует. Выберите другое имя."
             continue
         fi
@@ -1313,7 +1304,7 @@ create_config() {
         fi
         break
     done
-    
+
     if [ "$choice" -eq 1 ]; then
         run_creation_flow_mode1 "$CONFIG_NAME"
     elif [ "$choice" -eq 2 ]; then
@@ -1323,34 +1314,32 @@ create_config() {
     fi
 }
 
-# --- ОБЩАЯ ФУНКЦИЯ ДЛЯ ПРИМЕНЕНИЯ ОЧИСТКИ ---
 apply_deep_clean() {
     local configs_to_process=("$@")
     if [ ${#configs_to_process[@]} -eq 0 ]; then return; fi
 
     for conf_name in "${configs_to_process[@]}"; do deep_clean_config "$conf_name"; done
-    
+
     echo -e "\n🔄 Перезагрузка конфигурации systemd..."; sudo systemctl daemon-reload; sudo systemctl reset-failed
     echo "✅ Готово!"; pause_and_wait
 }
 
-# --- ФУНКЦИЯ ОСТАНОВКИ ОДНОЙ ИЛИ НЕСКОЛЬКИХ КОНФИГУРАЦИЙ ---
 stop_specific_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true | sort)
     local running_configs=(); for conf_name in "${all_configs[@]}"; do if is_config_truly_active "$conf_name"; then running_configs+=("$conf_name"); fi; done
     if [ ${#running_configs[@]} -eq 0 ]; then echo "⚙️  Нет работающих конфигураций для остановки."; pause_and_wait; return; fi
 
     echo "⚙️  Работающие конфигурации:"
-    for i in "${!running_configs[@]}"; do 
+    for i in "${!running_configs[@]}"; do
         local conf_name="${running_configs[$i]}"
         echo "🟢 $((i+1)). $conf_name"
-    done;
-    echo;
+    done
+    echo
 
     read -p "❓ Введите числа для остановки (через пробел, если несколько): " -a choices
     if [ ${#choices[@]} -eq 0 ]; then echo "⚙️  Не выбрано ни одной конфигурации."; return; fi
 
-    echo "✅ Команды на остановку отправлены!";
+    echo "✅ Команды на остановку отправлены!"
 
     local configs_to_stop=()
     for choice in "${choices[@]}"; do
@@ -1363,24 +1352,20 @@ stop_specific_configs() {
     echo "⚙️  Выбрано для остановки: ${configs_to_stop[*]}"
     for conf_name in "${configs_to_stop[@]}"; do
         sudo systemctl disable --now "awg-quick@awg-$conf_name" &>/dev/null || true
-    done;
+    done
     pause_and_wait
 }
 
-# --- ФУНКЦИЯ ОСТАНОВКИ ВСЕХ КОНФИГУРАЦИЙ ---
 stop_all_running_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true)
     local running_configs=(); for conf_name in "${all_configs[@]}"; do if is_config_truly_active "$conf_name"; then running_configs+=("$conf_name"); fi; done
     if [ ${#running_configs[@]} -eq 0 ]; then echo "⚙️  Нет работающих конфигураций для остановки."; pause_and_wait; return; fi
 
     for conf in "${running_configs[@]}"; do sudo systemctl disable --now "awg-quick@awg-$conf" &>/dev/null || true; done
-    echo "✅ Команды на полную остановку отправлены.";
+    echo "✅ Команды на полную остановку отправлены."
     pause_and_wait
 }
 
-# --- НАЧАЛО БЛОКА ФУНКЦИЙ ИЗМЕНЕНИЯ ---
-
-# Функция получения Endpoint сервера (IP:Port) из конфигурационного файла AmneziaWG
 get_server_endpoint() {
     local SERVER_CONFIG_PATH=$1
     local LISTEN_PORT
@@ -1401,32 +1386,6 @@ get_server_endpoint() {
     return 0
 }
 
-# Функция поиска следующей доступной подсети 192.168.X.0/24
-get_next_available_subnet() {
-    local SERVER_CONFIG_PATH=$1
-    local used_octets
-
-    mapfile -t used_octets < <(sudo grep -oP '192\.168\.\K[0-9]+(?=\.0/24)' "$SERVER_CONFIG_PATH" | sort -n)
-
-    for i in {1..254}; do
-        local found=false
-        for octet in "${used_octets[@]}"; do
-            if [[ "$i" -eq "$octet" ]]; then
-                found=true
-                break
-            fi
-        done
-        if ! $found; then
-            echo "192.168.${i}.0/24"
-            return 0
-        fi
-    done
-
-    echo ""
-    return 1
-}
-
-# Вспомогательная функция для обработки блока peer при пересоздании ключей
 process_recreate_peer_block_inline() {
     local peer_block="$1"
     local peer_pubkey="$2"
@@ -1467,7 +1426,6 @@ process_recreate_peer_block_inline() {
         local PEER_OBFS
         PEER_OBFS=$(echo "$OLD_PEER_CONFIG" | grep -E '^(MTU|Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)\s*=.*')
 
-
         local NEW_PEER_PRIVATE NEW_PEER_PUBLIC NEW_PSK
         NEW_PEER_PRIVATE=$(awg genkey)
         NEW_PEER_PUBLIC=$(echo "$NEW_PEER_PRIVATE" | awg pubkey)
@@ -1492,7 +1450,6 @@ process_recreate_peer_block_inline() {
             echo "[Interface]"
             echo "PrivateKey = $NEW_PEER_PRIVATE"
             echo "Address = $PEER_ADDRESS"
-            # DNS добавляем только если это клиент
             if [[ -n "$PEER_DNS" && "$current_peer_type" == "client" ]]; then echo "DNS = $PEER_DNS"; fi
             if [ -n "$PEER_OBFS" ]; then echo "$PEER_OBFS"; fi
             echo ""
@@ -1503,7 +1460,6 @@ process_recreate_peer_block_inline() {
             echo "AllowedIPs = $PEER_ALLOWED_IPS"
             echo "PersistentKeepalive = 15"
         } | sudo tee "$matching_peer_file" > /dev/null
-
 
         echo "$peer_block" | while IFS= read -r line; do
             if [[ "$line" =~ ^PublicKey[[:space:]]*=[[:space:]]* ]]; then
@@ -1519,7 +1475,6 @@ process_recreate_peer_block_inline() {
     fi
 }
 
-# Основная функция пересоздания ключей для указанного типа пиров
 recreate_peer_keys() {
     local CONFIG_NAME=$1
     local PEER_TYPE=$2
@@ -1536,11 +1491,6 @@ recreate_peer_keys() {
     if sudo awg show "$AWG_INTERFACE" &>/dev/null; then
         was_active=true; echo "   - Остановка сервиса ${AWG_INTERFACE}..."; sudo awg-quick down "$AWG_INTERFACE" &>/dev/null
     fi
-
-    local SERVER_PRIVATE_KEY
-    SERVER_PRIVATE_KEY=$(sudo grep -oP 'PrivateKey\s*=\s*\K.*' "$SERVER_CONFIG_PATH")
-    local SERVER_PUBLIC_KEY
-    SERVER_PUBLIC_KEY=$(echo "$SERVER_PRIVATE_KEY" | awg pubkey)
 
     local ENDPOINT
     ENDPOINT=$(get_server_endpoint "$SERVER_CONFIG_PATH")
@@ -1600,7 +1550,6 @@ recreate_peer_keys() {
     if command -v pause_and_wait &>/dev/null; then pause_and_wait; fi; return 0
 }
 
-# Функция-обертка для пересоздания ключей с подтверждением
 edit_recreate_keys_flow() {
     local CONFIG_NAME=$1; local PEER_TYPE=$2; local type_description=""
     case "$PEER_TYPE" in
@@ -1615,7 +1564,6 @@ edit_recreate_keys_flow() {
     recreate_peer_keys "$CONFIG_NAME" "$PEER_TYPE"; return $?
 }
 
-# Функция смены роутера-шлюза для выхода в интернет
 edit_change_gateway() {
     local CONFIG_NAME=$1; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local AWG_INTERFACE="awg-$CONFIG_NAME"; local SERVER_CONFIG_PATH
     SERVER_CONFIG_PATH=$(sudo find "$CONFIG_DIR" -name "awg-*.conf" -print -quit 2>/dev/null)
@@ -1672,40 +1620,28 @@ edit_change_gateway() {
     echo "✅ Шлюз для '$CONFIG_NAME' успешно изменен."; if command -v pause_and_wait &>/dev/null; then pause_and_wait; fi; return 0
 }
 
-# Функция добавления новых пиров указанного типа
 edit_add_peers() {
     local CONFIG_NAME=$1; local PEER_TYPE=$2; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local SERVER_CONFIG_PATH
     SERVER_CONFIG_PATH=$(sudo find "$CONFIG_DIR" -name "awg-*.conf" -print -quit 2>/dev/null)
     if [ -z "$SERVER_CONFIG_PATH" ]; then echo "❌ Ошибка: конфигурационный файл сервера не найден"; return 1; fi
-    
+
     local config_mode; config_mode=$(get_config_mode "$CONFIG_NAME")
     local has_ipv6="false"; if sudo grep -q "fd42:42:" "$SERVER_CONFIG_PATH"; then has_ipv6="true"; fi
 
     local all_peer_files=(); while IFS= read -r -d '' file; do all_peer_files+=("$file"); done < <(sudo find "$CONFIG_DIR" \( -name "client*.conf" -o -name "router*.conf" \) -type f -print0 2>/dev/null)
     local remaining_slots=$((253 - ${#all_peer_files[@]})); if [ "$remaining_slots" -le 0 ]; then echo "⚙️  Достигнут максимальный лимит пиров (253)."; if command -v pause_and_wait &>/dev/null; then pause_and_wait; fi; return 1; fi
 
-    # Определяем русские названия для типов пиров
-    local peer_type_russian
     local peer_type_genitive
     case "$PEER_TYPE" in
-        "client")
-            peer_type_russian="клиентов"
-            peer_type_genitive="клиентов"
-            ;;
-        "router")
-            peer_type_russian="роутеров"
-            peer_type_genitive="роутеров"
-            ;;
-        *)
-            peer_type_russian="${PEER_TYPE}ов"
-            peer_type_genitive="${PEER_TYPE}ов"
-            ;;
+        "client") peer_type_genitive="клиентов" ;;
+        "router") peer_type_genitive="роутеров" ;;
+        *) peer_type_genitive="${PEER_TYPE}ов" ;;
     esac
 
     local new_peer_count; while true; do read -p "❓ Сколько НОВЫХ $peer_type_genitive вы хотите добавить? (1-$remaining_slots, или Enter для отмены): " new_peer_count
         if [ -z "$new_peer_count" ]; then echo "⚙️  Отмена."; return 1; fi
         if [[ "$new_peer_count" =~ ^[0-9]+$ ]] && [ "$new_peer_count" -ge 1 ] && [ "$new_peer_count" -le "$remaining_slots" ]; then break; else echo "❌ Ошибка! Введите число от 1 до $remaining_slots."; fi; done
-    
+
     local DNS_SETTINGS=""; if [[ "$PEER_TYPE" == "client" ]]; then get_dns_settings DNS_SETTINGS "$has_ipv6"; fi
     local OBFUSCATION_SETTINGS=""
     OBFUSCATION_SETTINGS=$(sudo grep -E '^(MTU|Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)\s*=.*' "$SERVER_CONFIG_PATH" 2>/dev/null || true)
@@ -1724,7 +1660,7 @@ edit_add_peers() {
 
     mapfile -t used_ip_octets < <(sudo grep "AllowedIPs" "$SERVER_CONFIG_PATH" | grep -oP '\.([0-9]+)/' | tr -d './' | sort -n)
     mapfile -t existing_lan_subnets < <(sudo grep "LAN:" "$SERVER_CONFIG_PATH" | grep -oP '\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/24')
-    
+
     local new_peers_blocks=()
     local newly_added_lan_subnets=()
 
@@ -1741,19 +1677,19 @@ edit_add_peers() {
 
         local next_ip_octet; for octet in {2..254}; do local is_used=false; for used_octet in "${used_ip_octets[@]}"; do if [[ "$octet" == "$used_octet" ]]; then is_used=true; break; fi; done; if ! $is_used; then next_ip_octet=$octet; break; fi; done
         if [ -z "$next_ip_octet" ]; then echo "❌ Не удалось найти свободный IP-адрес для нового пира."; break; fi
-        used_ip_octets+=("$next_ip_octet") 
+        used_ip_octets+=("$next_ip_octet")
 
         local PEER_IP_V4="${AWG_NETWORK_V4_PREFIX}.${next_ip_octet}"
         local PEER_IP_V6=""; if $has_ipv6; then PEER_IP_V6="${AWG_NETWORK_V6_PREFIX}${next_ip_octet}"; fi
         local PEER_PRIVKEY PEER_PUBKEY PEER_PSK; PEER_PRIVKEY=$(awg genkey); PEER_PUBKEY=$(echo "$PEER_PRIVKEY" | awg pubkey); PEER_PSK=$(awg genpsk)
-        
+
         local PEER_ALLOWED_IPS_ON_SERVER="$PEER_IP_V4/32"; if [ -n "$PEER_IP_V6" ]; then PEER_ALLOWED_IPS_ON_SERVER+=", $PEER_IP_V6/128"; fi
-        
+
         local peer_comment_for_file="# ${PEER_TYPE^} $next_peer_num for $CONFIG_NAME"
         local server_peer_comment="# Peer: ${PEER_TYPE^} $next_peer_num"
         local peer_address="$PEER_IP_V4/24"; if [ -n "$PEER_IP_V6" ]; then peer_address+=", $PEER_IP_V6/64"; fi
         local new_lan_subnet=""
-        
+
         if [[ "$PEER_TYPE" == "router" ]] && [[ "$config_mode" != *"[Сервер]"* ]]; then
             get_router_lan_subnet new_lan_subnet "$next_peer_num" "$AWG_SUBNET_V4" "${existing_lan_subnets[@]}" "${newly_added_lan_subnets[@]}"
             if [ -z "$new_lan_subnet" ]; then echo "❌ Создание отменено из-за ошибки выбора подсети."; break; fi
@@ -1762,24 +1698,24 @@ edit_add_peers() {
             local lan_comment_part=" (LAN: $new_lan_subnet)"
             peer_comment_for_file+="$lan_comment_part"; server_peer_comment+="$lan_comment_part"
         fi
-        
+
         {
             echo "$peer_comment_for_file"; echo "[Interface]"; echo "PrivateKey = $PEER_PRIVKEY"; echo "Address = $peer_address"
             if [[ "$PEER_TYPE" == "client" && -n "$DNS_SETTINGS" ]]; then echo "$DNS_SETTINGS"; fi
             if [ -n "$OBFUSCATION_SETTINGS" ]; then printf "%s\n" "$OBFUSCATION_SETTINGS"; fi
             echo ""; echo "[Peer]"; echo "PublicKey = $SERVER_PUBLIC_KEY"; echo "PresharedKey = $PEER_PSK"; echo "Endpoint = $ENDPOINT"
-            
+
             local peer_file_allowed_ips
             if [[ "$PEER_TYPE" == "client" ]]; then
-                if [[ "$config_mode" == *"[LAN]"* ]]; then # Режим 3
+                if [[ "$config_mode" == *"[LAN]"* ]]; then
                     peer_file_allowed_ips=$(generate_client_allowed_ips_string "$AWG_SUBNET_V4" "${existing_lan_subnets[@]}" "$new_lan_subnet")
-                else # Режим 1 и 2
+                else
                     peer_file_allowed_ips="0.0.0.0/0, ::/0"
                 fi
-            else # Для роутеров
-                if [[ "$config_mode" == *"[Роутер]"* ]]; then # Режим 2
+            else
+                if [[ "$config_mode" == *"[Роутер]"* ]]; then
                     peer_file_allowed_ips="$AWG_SUBNET_V4, 0.0.0.0/0, ::/0"
-                else # Режим 3
+                else
                     peer_file_allowed_ips="$AWG_SUBNET_V4, $new_lan_subnet"
                 fi
             fi
@@ -1804,22 +1740,22 @@ EOF
     local final_lan_subnets=("${existing_lan_subnets[@]}" "${newly_added_lan_subnets[@]}")
     if [[ "$config_mode" != *"[Сервер]"* ]] && [ ${#final_lan_subnets[@]} -gt 0 ]; then
         local client_final_allowed_ips=$(generate_client_allowed_ips_string "$AWG_SUBNET_V4" "${final_lan_subnets[@]}")
-        
+
         for peer_file in "$CONFIG_DIR"/{router,client}*.conf; do
             if [ ! -f "$peer_file" ]; then continue; fi
-            
+
             if [[ "$(basename "$peer_file")" == client* ]]; then
-                 if [[ "$config_mode" == *"[Роутер]"* ]]; then # Режим 2
+                 if [[ "$config_mode" == *"[Роутер]"* ]]; then
                     sudo sed -i "s|^AllowedIPs = .*|AllowedIPs = 0.0.0.0/0, ::/0|" "$peer_file"
-                 else # Режим 3
+                 else
                     sudo sed -i "s|^AllowedIPs = .*|AllowedIPs = $client_final_allowed_ips|" "$peer_file"
                  fi
             elif [[ "$(basename "$peer_file")" == router* ]]; then
                 local router_lan; router_lan=$(grep "# Router" "$peer_file" | grep -oP '\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/24')
                 local router_final_allowed_ips
-                if [[ "$config_mode" == *"[Роутер]"* ]]; then # Режим 2
+                if [[ "$config_mode" == *"[Роутер]"* ]]; then
                     router_final_allowed_ips="$AWG_SUBNET_V4, 0.0.0.0/0, ::/0"
-                else # Режим 3
+                else
                     router_final_allowed_ips="$AWG_SUBNET_V4, $router_lan"
                 fi
                 sudo sed -i "s|^AllowedIPs = .*|AllowedIPs = $router_final_allowed_ips|" "$peer_file"
@@ -1829,7 +1765,7 @@ EOF
 
     local TEMP_CONFIG; TEMP_CONFIG=$(mktemp); sudo sed -n '1,/^$/p' "$SERVER_CONFIG_PATH" > "$TEMP_CONFIG"
     local router_blocks=(); local client_blocks=(); while IFS= read -r -d '' peer_block; do if [[ -z "$peer_block" || "$peer_block" == $'\n' ]]; then continue; fi; if [[ "$peer_block" =~ Peer:[[:space:]]+Router ]]; then router_blocks+=("$peer_block"); elif [[ "$peer_block" =~ Peer:[[:space:]]+Client ]]; then client_blocks+=("$peer_block"); fi; done < <(sudo awk 'BEGIN{RS="\n\n"; ORS="\0"} /^# Peer:/{print}' "$SERVER_CONFIG_PATH")
-    
+
     if [[ "$PEER_TYPE" == "router" ]]; then
         router_blocks+=("${new_peers_blocks[@]}")
     else
@@ -1847,7 +1783,6 @@ EOF
     echo "✅ Успешно добавлено $new_peer_count новых пиров типа '$PEER_TYPE'."; if command -v pause_and_wait &>/dev/null; then pause_and_wait; fi; return 0
 }
 
-# Функция удаления выбранных пиров указанного типа
 edit_delete_peers() {
     local CONFIG_NAME=$1; local PEER_TYPE=$2; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local SERVER_CONFIG_PATH
     SERVER_CONFIG_PATH=$(sudo find "$CONFIG_DIR" -name "awg-*.conf" -print -quit 2>/dev/null)
@@ -1855,7 +1790,7 @@ edit_delete_peers() {
 
     local deletable_peers=(); while IFS= read -r -d '' file; do deletable_peers+=("$file"); done < <(sudo find "$CONFIG_DIR" -name "${PEER_TYPE}*.conf" -type f -print0 2>/dev/null | sort -zV)
     if [ ${#deletable_peers[@]} -eq 0 ]; then echo "⚙️  Нет пиров типа '$PEER_TYPE' для удаления."; if command -v pause_and_wait &>/dev/null; then pause_and_wait; fi; return 1; fi
-    
+
     local current_gateway_pubkey=""; if [[ "$PEER_TYPE" == "router" ]]; then current_gateway_pubkey=$(sudo awk 'BEGIN{RS="\n\n"} /\[Peer\]/ && /0\.0\.0\.0\/0/ {match($0, /PublicKey = ([^\n]+)/, arr); if (arr[1]) print arr[1]}' "$SERVER_CONFIG_PATH" | head -1); fi
 
     local peers_to_delete=(); local pubkeys_to_delete=()
@@ -1884,7 +1819,7 @@ edit_delete_peers() {
         if [ ${#peers_to_delete[@]} -ge ${#deletable_peers[@]} ]; then echo "❌ Ошибка: Нельзя удалить всех пиров типа '$PEER_TYPE'."; echo "❌ Пожалуйста, попробуйте снова."; continue; fi
         if [ ${#peers_to_delete[@]} -gt 0 ]; then break; fi
     done
-    
+
     read -p "❓ Вы уверены, что хотите удалить выбранных пиров? (1 - да, 2 - нет): " confirm
     if [[ "$confirm" != "1" ]]; then echo "⚙️  Отменено."; return 1; fi
 
@@ -1892,14 +1827,14 @@ edit_delete_peers() {
     if sudo awg show "$AWG_INTERFACE" &>/dev/null; then was_active=true; sudo awg-quick down "$AWG_INTERFACE" &>/dev/null; fi
 
     local TEMP_CONFIG; TEMP_CONFIG=$(mktemp); sudo sed -n '1,/^$/p' "$SERVER_CONFIG_PATH" > "$TEMP_CONFIG"
-    
+
     while IFS= read -r -d '' peer_block; do
         if [[ -z "$peer_block" || "$peer_block" == $'\n' ]]; then continue; fi
         local peer_pubkey; peer_pubkey=$(echo "$peer_block" | grep -oP 'PublicKey\s*=\s*\K.*'); local should_delete=false
         for del_pubkey in "${pubkeys_to_delete[@]}"; do if [[ -n "$peer_pubkey" && "$peer_pubkey" == "$del_pubkey" ]]; then should_delete=true; break; fi; done
         if ! $should_delete; then printf "\n\n%s" "$peer_block" >> "$TEMP_CONFIG"; fi
     done < <(sudo awk 'BEGIN{RS="\n\n"; ORS="\0"} /^# Peer:/{print}' "$SERVER_CONFIG_PATH")
-    
+
     for peer_path in "${peers_to_delete[@]}"; do echo "   - Удаление файла конфигурации $(basename "$peer_path")..."; sudo rm "$peer_path"; done
 
     local CLEANED_CONFIG; CLEANED_CONFIG=$(mktemp)
@@ -1907,20 +1842,19 @@ edit_delete_peers() {
     sudo cp "$CLEANED_CONFIG" "$SERVER_CONFIG_PATH"; rm "$TEMP_CONFIG" "$CLEANED_CONFIG"
 
     if $was_active; then sudo awg-quick up "$AWG_INTERFACE" &>/dev/null; verify_tunnel_activation "$AWG_INTERFACE"; fi
-    
+
     echo "✅ Указанные пиры были успешно удалены."; if command -v pause_and_wait &>/dev/null; then pause_and_wait; fi; return 0
 }
 
-# Главная функция интерфейса изменения одной конфигурации
 run_edit_flow_for_config() {
     local CONFIG_NAME=$1; local total_configs=$2; local current_config_index=$3
     while true; do
         clear; local mode; mode=$(get_config_mode "$CONFIG_NAME")
         local server_conf_path; server_conf_path=$(sudo find "/etc/amnezia/amneziawg/$CONFIG_NAME" -name "awg-*.conf" -print -quit 2>/dev/null)
         echo "⚙️  Изменение конфигурации '$CONFIG_NAME' $mode"; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-        
+
         local back_option_num=5
-        
+
         if sudo grep -q "(Mode 2)" "$server_conf_path" 2>/dev/null; then
             echo "1. Сменить роутер для выхода в интернет"
             echo "2. Пересоздать ключи для всех"
@@ -1940,7 +1874,7 @@ run_edit_flow_for_config() {
             echo "6. Добавить клиентов"
             echo "7. Удалить клиентов"
             back_option_num=8
-        else # Режим 1
+        else
             echo "1. Пересоздать ключи для всех"
             echo "2. Пересоздать ключи для клиентов"
             echo "3. Добавить клиентов"
@@ -1971,7 +1905,7 @@ run_edit_flow_for_config() {
                 8) if [ "$back_option_num" -eq 9 ]; then break; else return 1; fi ;;
                 9) return 1 ;; *) clear
             esac
-        else # Режим 1
+        else
             case $choice in
                 1) edit_recreate_keys_flow "$CONFIG_NAME" "all" && break ;; 2) edit_recreate_keys_flow "$CONFIG_NAME" "client" && break ;;
                 3) edit_add_peers "$CONFIG_NAME" "client" && break ;; 4) edit_delete_peers "$CONFIG_NAME" "client" && break ;;
@@ -1983,14 +1917,13 @@ run_edit_flow_for_config() {
     return 0
 }
 
-# Главное меню для входа в режим изменения конфигураций
 edit_configs_menu() {
     while true; do
         clear; echo "⚙️  Изменение конфигураций"; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         echo "1. Изменить одну или несколько конфигураций"; echo "2. Изменить ВСЕ конфигурации"; echo "3. Назад"
         read -p "-> " choice; echo; case $choice in 1 | 2) break ;; 3) return 0 ;; *) clear ;; esac
     done
-    
+
     local all_configs=(); while IFS= read -r -d '' dir; do all_configs+=("$(basename "$dir")"); done < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z)
     if [ ${#all_configs[@]} -eq 0 ]; then echo -e "⚙️  Нет конфигураций для изменения.\n"; read -p "Нажмите Enter для возврата в главное меню..."; return 0; fi
 
@@ -2016,13 +1949,10 @@ edit_configs_menu() {
     for conf_name in "${configs_to_edit[@]}"; do if ! run_edit_flow_for_config "$conf_name" "${#configs_to_edit[@]}" "$i"; then break; fi; i=$((i+1)); done
 }
 
-# --- КОНЕЦ БЛОКА ФУНКЦИЙ ИЗМЕНЕНИЯ ---
-
-# --- ФУНКЦИЯ УДАЛЕНИЯ ОДНОЙ ИЛИ НЕСКОЛЬКИХ КОНФИГУРАЦИЙ ---
 delete_specific_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true | sort)
     if [ ${#all_configs[@]} -eq 0 ]; then echo "⚙️  Нет конфигураций для удаления."; pause_and_wait; return; fi
-    echo -e "⚙️  Существующие конфигурации:\n";
+    echo -e "⚙️  Существующие конфигурации:\n"
     for i in "${!all_configs[@]}"; do
         local conf_name="${all_configs[$i]}"; local icon="🔴"; if is_config_truly_active "$conf_name"; then icon="🟢"; fi; echo "$icon $((i+1)). $conf_name"
     done; echo
@@ -2035,7 +1965,7 @@ delete_specific_configs() {
         else echo "⚠️  Предупреждение: Неверное число '$choice'."; fi
     done
     if [ ${#valid_configs_to_delete[@]} -eq 0 ]; then echo "⚙️  Не выбрано корректных конфигураций."; return; fi
-    
+
     echo -e "\n🔥 Будут удалены:\n"
     for conf in "${valid_configs_to_delete[@]}"; do
         if is_config_truly_active "$conf"; then
@@ -2045,14 +1975,13 @@ delete_specific_configs() {
         fi
     done
     echo
-    
+
     read -p "❓ Продолжить? (1 - да, 2 - нет): " confirm
     if [[ "$confirm" != "1" ]]; then echo "⚙️  Удаление отменено."; return; fi
-    
+
     apply_deep_clean "${valid_configs_to_delete[@]}"
 }
 
-# --- ФУНКЦИЯ УДАЛЕНИЯ ВСЕХ ВКЛЮЧЕННЫХ КОНФИГУРАЦИЙ ---
 delete_all_running_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true)
     local running_configs=(); for conf_name in "${all_configs[@]}"; do if is_config_truly_active "$conf_name"; then running_configs+=("$conf_name"); fi; done
@@ -2065,7 +1994,6 @@ delete_all_running_configs() {
     apply_deep_clean "${running_configs[@]}"
 }
 
-# --- ФУНКЦИЯ: УДАЛЕНИЕ ВСЕХ ВЫКЛЮЧЕННЫХ КОНФИГУРАЦИЙ ---
 delete_all_stopped_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true)
     local stopped_configs=(); for conf_name in "${all_configs[@]}"; do if ! is_config_truly_active "$conf_name"; then stopped_configs+=("$conf_name"); fi; done
@@ -2078,11 +2006,10 @@ delete_all_stopped_configs() {
     apply_deep_clean "${stopped_configs[@]}"
 }
 
-# --- ФУНКЦИЯ: УДАЛЕНИЕ АБСОЛЮТНО ВСЕХ КОНФИГУРАЦИЙ ---
 delete_all_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true)
     if [ ${#all_configs[@]} -eq 0 ]; then echo "⚙️  Нет конфигураций для удаления."; pause_and_wait; return; fi
-    
+
     echo "🔥🔥🔥 ПРЕДУПРЕЖДЕНИЕ! 🔥🔥🔥"
     echo -e "Будут удалены ВСЕ конфигурации:\n"
     for conf in "${all_configs[@]}"; do
@@ -2093,18 +2020,17 @@ delete_all_configs() {
         fi
     done
     echo
-    
+
     read -p "❓ Продолжить? (1 - да, 2 - нет): " confirm
     if [[ "$confirm" != "1" ]]; then echo "⛔ Удаление отменено."; return; fi
-    
+
     apply_deep_clean "${all_configs[@]}"
 }
 
-# --- ОБЩАЯ ФУНКЦИЯ ДЛЯ ЗАПУСКА КОНФИГУРАЦИЙ ---
 run_activation_logic() {
     local configs_to_activate=("$@")
     if [ ${#configs_to_activate[@]} -eq 0 ]; then echo "⚙️  Нет конфигураций для активации."; return; fi
-    
+
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true)
     local running_configs=(); for conf_name in "${all_configs[@]}"; do if is_config_truly_active "$conf_name"; then running_configs+=("$conf_name"); fi; done
 
@@ -2121,8 +2047,8 @@ run_activation_logic() {
         s_path=$(sudo find "/etc/amnezia/amneziawg/$s_conf" -name "awg-*.conf" -print -quit 2>/dev/null); is_conflicting=false
         if [ ! -f "$s_path" ]; then echo "⚠️  В '$s_conf' не найден awg-*.conf. Пропускаю."; continue; fi
         port=$(sudo grep -oP 'ListenPort\s*=\s*\K[0-9]+' "$s_path" | head -n 1 || echo ""); subnet=$(sudo grep -oP 'Address\s*=\s*10\.\K[0-9]+\.[0-9]+' "$s_path" | head -n 1 || echo "")
-        if [ -n "$port" ] && [ -n "${running_params["port:$port"]}" ]; then is_conflicting=true; conflicts_map["$s_conf"]="${running_params["port:$port"]}"; fi
-        if [ -n "$subnet" ] && [ -n "${running_params["subnet:$subnet"]}" ]; then is_conflicting=true; conflicts_map["$s_conf"]="${running_params["subnet:$subnet"]}"; fi
+        if [ -n "$port" ] && [ -n "${running_params["port:$port"]:-}" ]; then is_conflicting=true; conflicts_map["$s_conf"]="${running_params["port:$port"]}"; fi
+        if [ -n "$subnet" ] && [ -n "${running_params["subnet:$subnet"]:-}" ]; then is_conflicting=true; conflicts_map["$s_conf"]="${running_params["subnet:$subnet"]}"; fi
         if $is_conflicting; then conflicting_stopped_configs+=("$s_conf"); else safe_to_activate+=("$s_conf"); fi
     done
 
@@ -2137,9 +2063,9 @@ run_activation_logic() {
             *) echo "⚙️  Конфликтующие конфигурации будут пропущены.";;
         esac
     fi
-    
+
     if [ ${#safe_to_activate[@]} -eq 0 ]; then echo; echo "⚙️  Нет конфигураций для запуска."; return; fi
-    
+
     echo; echo "🚀 Активация: ${safe_to_activate[*]}"
     for conf_name in "${safe_to_activate[@]}"; do
         local AWG_INTERFACE="awg-$conf_name"; local CONFIG_DIR="/etc/amnezia/amneziawg/$conf_name"
@@ -2147,12 +2073,11 @@ run_activation_logic() {
         if [ -z "$SERVER_CONFIG_PATH" ]; then echo "   - ⚠️  Не найден .conf для '$conf_name', пропускаю."; continue; fi
         sudo ln -sf "$SERVER_CONFIG_PATH" "/etc/amnezia/amneziawg/${AWG_INTERFACE}.conf"
         echo "   - Запуск '$conf_name'..."; ensure_awg_systemd_resilience "${AWG_INTERFACE}"
-    sudo systemctl enable --now "awg-quick@${AWG_INTERFACE}"
+        sudo systemctl enable --now "awg-quick@${AWG_INTERFACE}"
         verify_tunnel_activation "$AWG_INTERFACE"
     done
 }
 
-# --- ФУНКЦИЯ АКТИВАЦИИ ВСЕХ НЕАКТИВНЫХ КОНФИГУРАЦИЙ ---
 activate_all_stopped_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true | sort)
     local stopped_configs=(); for conf_name in "${all_configs[@]}"; do if ! is_config_truly_active "$conf_name"; then stopped_configs+=("$conf_name"); fi; done
@@ -2161,13 +2086,12 @@ activate_all_stopped_configs() {
     run_activation_logic "${stopped_configs[@]}"; pause_and_wait
 }
 
-# --- ФУНКЦИЯ АКТИВАЦИИ ОДНОЙ ИЛИ НЕСКОЛЬКИХ КОНФИГУРАЦИЙ ---
 activate_specific_configs() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true | sort)
     local stopped_configs=(); for conf_name in "${all_configs[@]}"; do if ! is_config_truly_active "$conf_name"; then stopped_configs+=("$conf_name"); fi; done
     if [ ${#stopped_configs[@]} -eq 0 ]; then echo "⚙️  Нет выключенных конфигураций для активации."; pause_and_wait; return; fi
 
-    echo "⚙️  Выключенные конфигурации:";
+    echo "⚙️  Выключенные конфигурации:"
     for i in "${!stopped_configs[@]}"; do echo "🔴 $((i+1)). ${stopped_configs[$i]}"; done; echo
 
     read -p "❓ Введите числа для активации (через пробел, если несколько): " -a choices
@@ -2182,18 +2106,15 @@ activate_specific_configs() {
     run_activation_logic "${configs_to_activate[@]}"; pause_and_wait
 }
 
-# --- НАЧАЛО БЛОКА НОВЫХ ФУНКЦИЙ ДЛЯ СВОДКИ И СОСТОЯНИЯ ---
-
-# --- ФУНКЦИЯ ОТОБРАЖЕНИЯ СВОДКИ ДЛЯ ОДНОЙ КОНФИГУРАЦИИ ---
 show_summary_for_config() {
     local CONFIG_NAME=$1; local CONFIG_DIR="/etc/amnezia/amneziawg/$CONFIG_NAME"; local SERVER_CONFIG_PATH
     SERVER_CONFIG_PATH=$(sudo find "$CONFIG_DIR" -name "awg-*.conf" -print -quit 2>/dev/null)
     if [ ! -f "$SERVER_CONFIG_PATH" ]; then echo "❌ Ошибка: не найден главный файл конфигурации для '$CONFIG_NAME'."; return; fi
-    
+
     local SERVER_IP; SERVER_IP=$(get_server_public_ip)
     if [ "$SERVER_IP" == "error" ]; then SERVER_IP="<не удалось определить>"; fi
 
-    echo "📋 ИНФОРМАЦИЯ ДЛЯ '$CONFIG_NAME':"
+    echo "📋 ИНФОРМАЦИЯ ДЛЯ '$CONFIG_NAME' (интерфейс: awg-$CONFIG_NAME):"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
     if sudo grep -q "(Mode 1)" "$SERVER_CONFIG_PATH"; then
@@ -2210,7 +2131,6 @@ show_summary_for_config() {
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 }
 
-# --- МЕНЮ ДЛЯ ОТОБРАЖЕНИЯ ИНФОРМАЦИИ И ЭКСПОРТА КОНФИГОВ ---
 info_menu() {
     local choice
     while true; do
@@ -2218,28 +2138,17 @@ info_menu() {
         echo "1. Информация про одну или несколько конфигураций"; echo "2. Информация про все ВКЛЮЧЕННЫЕ конфигурации"
         echo "3. Информация про все ВЫКЛЮЧЕННЫЕ конфигурации"; echo "4. Информация про ВСЕ конфигурации"; echo "5. Назад"
         read -p "-> " choice; echo
-        
-        # Проверка на пустой ввод
-        if [[ -z "$choice" ]]; then
-            continue
-        fi
-        
-        # Если выбран выход, сразу выходим
-        if [[ "$choice" == "5" ]]; then
-            break
-        fi
-        
-        # Проверка на правильность выбора
-        if [[ ! "$choice" =~ ^[1-4]$ ]]; then
-            continue
-        fi
-        
+
+        if [[ -z "$choice" ]]; then continue; fi
+        if [[ "$choice" == "5" ]]; then break; fi
+        if [[ ! "$choice" =~ ^[1-4]$ ]]; then continue; fi
+
         mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true | sort)
         if [ ${#all_configs[@]} -eq 0 ]; then echo "⚙️  Конфигурации не найдены."; pause_and_wait; return; fi
         local configs_to_show=()
         case $choice in
             1)
-                echo "⚙️  Существующие конфигурации:";
+                echo "⚙️  Существующие конфигурации:"
                 for i in "${!all_configs[@]}"; do local conf_name="${all_configs[$i]}"; local icon="🔴"; if is_config_truly_active "$conf_name"; then icon="🟢"; fi; echo "$icon $((i+1)). $conf_name"; done; echo
                 read -p "❓ Введите числа для просмотра (через пробел, если несколько): " -a choices_nums
                 if [ ${#choices_nums[@]} -eq 0 ]; then echo "⚙️  Не выбрано ни одной конфигурации."; continue; fi
@@ -2253,18 +2162,17 @@ info_menu() {
             for conf_name in "${configs_to_show[@]}"; do show_summary_for_config "$conf_name"; export_configs "$conf_name"; done
             pause_and_wait
         fi
-        break 
+        break
     done
 }
 
-# --- ФУНКЦИЯ ДЛЯ ПРОСМОТРА СОСТОЯНИЯ (WG SHOW) ---
 show_specific_configs_state() {
     mapfile -t all_configs < <(find /etc/amnezia/amneziawg -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true | sort)
     if [ ${#all_configs[@]} -eq 0 ]; then echo "⚙️  Конфигурации не найдены."; pause_and_wait; return; fi
 
-    echo "⚙️  Существующие конфигурации:";
+    echo "⚙️  Существующие конфигурации:"
     for i in "${!all_configs[@]}"; do local conf_name="${all_configs[$i]}"; local icon="🔴"; if is_config_truly_active "$conf_name"; then icon="🟢"; fi; echo "$icon $((i+1)). $conf_name"; done; echo
-    
+
     read -p "❓ Введите числа для просмотра состояния (через пробел, если несколько): " -a choices
     if [ ${#choices[@]} -eq 0 ]; then echo "⚙️  Не выбрано ни одной конфигурации."; return; fi
 
@@ -2282,7 +2190,6 @@ show_all_configs_state() {
     if ! sudo awg show | grep -q 'interface:'; then echo "⚙️  Нет активных конфигураций."; else sudo awg show; fi; pause_and_wait
 }
 
-# --- МЕНЮ ДЛЯ ОТОБРАЖЕНИЯ СОСТОЯНИЯ ---
 show_state_menu() {
     while true; do
        clear; echo "⚙️  Состояние конфигураций"; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -2291,8 +2198,6 @@ show_state_menu() {
        case $choice in 1) show_specific_configs_state; break ;; 2) show_all_configs_state; break ;; 3) break ;; *) clear ;; esac
     done
 }
-
-# --- КОНЕЦ БЛОКА НОВЫХ ФУНКЦИЙ ---
 
 # --- ГЛАВНОЕ МЕНЮ ---
 run_first_time_setup
@@ -2310,7 +2215,7 @@ while true; do
 
     if [ ${#running_configs[@]} -gt 0 ]; then
         echo "⚙️  Включенные конфигурации:"
-        for conf in "${running_configs[@]}"; do 
+        for conf in "${running_configs[@]}"; do
             mode_display=$(get_config_mode "$conf")
             printf "🟢 %s \033[38;5;242m%s\033[0m\n" "$conf" "$mode_display"
         done
@@ -2318,13 +2223,13 @@ while true; do
     fi
     if [ ${#stopped_configs[@]} -gt 0 ]; then
         echo "⚙️  Выключенные конфигурации:"
-        for conf in "${stopped_configs[@]}"; do 
+        for conf in "${stopped_configs[@]}"; do
             mode_display=$(get_config_mode "$conf")
             printf "🔴 %s \033[38;5;242m%s\033[0m\n" "$conf" "$mode_display"
         done
         printf "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
     fi
-    if [ ${#all_configs[@]} -eq 0 ]; then 
+    if [ ${#all_configs[@]} -eq 0 ]; then
         echo "⚙️  Конфигурации пока не созданы."
         printf "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
     fi
